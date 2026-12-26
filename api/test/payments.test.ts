@@ -9,8 +9,9 @@ async function setup() {
   return { homeId, members, billId: bill.body.id, firstShare }
 }
 
-function pay(billId: string, shareId: string, key?: string) {
+function pay(billId: string, shareId: string, key?: string, amountCents?: number) {
   return call<Share>('POST', `/api/bills/${billId}/shares/${shareId}/pay`, {
+    body: amountCents === undefined ? undefined : { amountCents },
     headers: key ? { 'Idempotency-Key': key } : {},
   })
 }
@@ -75,6 +76,61 @@ describe('pay a share', () => {
     const paid = await pay('does-not-exist', firstShare.id, crypto.randomUUID())
 
     expect(paid.status).toBe(404)
+  })
+
+  it('accepts partial payments and subtracts them from the outstanding balance', async () => {
+    const { homeId, billId, firstShare } = await setup()
+
+    const paid = await pay(billId, firstShare.id, 'partial-250', 250)
+    const outstanding = await balances(homeId)
+
+    expect(paid.status).toBe(200)
+    expect(paid.body.amountCents).toBe(250)
+    expect(paid.body.paidAt).toEqual(expect.any(String))
+    expect(outstanding.body.balances.map((balance) => balance.outstandingCents)).toEqual([250, 500])
+  })
+
+  it('rejects an overpayment without changing the outstanding balance', async () => {
+    const { homeId, billId, firstShare } = await setup()
+    await pay(billId, firstShare.id, 'partial-300', 300)
+
+    const overpayment = await pay(billId, firstShare.id, 'too-much', 201)
+    const outstanding = await balances(homeId)
+
+    expect(overpayment.status).toBe(422)
+    expect(outstanding.body.balances.map((balance) => balance.outstandingCents)).toEqual([200, 500])
+  })
+
+  it('replays a partial payment with the same key without charging twice', async () => {
+    const { homeId, billId, firstShare } = await setup()
+    const first = await pay(billId, firstShare.id, 'retry-partial', 175)
+    const retry = await pay(billId, firstShare.id, 'retry-partial', 175)
+    const outstanding = await balances(homeId)
+
+    expect(retry.status).toBe(200)
+    expect(retry.body).toEqual(first.body)
+    expect(outstanding.body.balances.map((balance) => balance.outstandingCents)).toEqual([325, 500])
+  })
+
+  it('rejects reuse of a payment key with a different amount', async () => {
+    const { billId, firstShare } = await setup()
+    await pay(billId, firstShare.id, 'changed-amount-key', 100)
+
+    const conflict = await pay(billId, firstShare.id, 'changed-amount-key', 125)
+
+    expect(conflict.status).toBe(409)
+  })
+
+  it('allows only one of two concurrent payments that together exceed the balance', async () => {
+    const { homeId, billId, firstShare } = await setup()
+    const responses = await Promise.all([
+      pay(billId, firstShare.id, 'race-350-a', 350),
+      pay(billId, firstShare.id, 'race-350-b', 350),
+    ])
+    const outstanding = await balances(homeId)
+
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 422])
+    expect(outstanding.body.balances.map((balance) => balance.outstandingCents)).toEqual([150, 500])
   })
 })
 

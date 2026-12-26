@@ -10,6 +10,14 @@ type ShareRow = {
   amount_cents: number
   paid_at: string | null
   idempotency_key?: string | null
+  paid_cents?: number
+}
+type PaymentRow = {
+  id: number
+  share_id: number
+  amount_cents: number
+  idempotency_key: string
+  created_at: string
 }
 
 const app = new Hono<{ Bindings: Bindings }>()
@@ -155,29 +163,129 @@ app.post('/api/bills/:billId/shares/:shareId/pay', async (c) => {
   if (!key || key.trim().length === 0 || key.length > 200)
     return error(c, 400, 'A valid Idempotency-Key header is required')
   if (!validBillId(billId) || shareId === null) return error(c, 404, 'Bill or share not found')
+  const hasBody = c.req.raw.body !== null
+  const body = hasBody ? await bodyObject(c.req.raw) : null
+  if (hasBody && !body) return error(c, 400, 'Payment body must be valid JSON')
+  if (
+    body &&
+    body.amountCents !== undefined &&
+    (typeof body.amountCents !== 'number' ||
+      !Number.isSafeInteger(body.amountCents) ||
+      body.amountCents <= 0)
+  ) {
+    return error(c, 422, 'amountCents must be a positive whole number')
+  }
+  const amountValue = body?.amountCents
+  const requestedAmount = typeof amountValue === 'number' ? amountValue : undefined
+
   try {
-    const now = new Date().toISOString()
-    const update = await c.env.DB.prepare(
-      'UPDATE shares SET paid_at = ?, idempotency_key = ? WHERE id = ? AND bill_id = ? AND paid_at IS NULL',
+    const prior = await c.env.DB.prepare(
+      'SELECT id, share_id, amount_cents, idempotency_key, created_at FROM payments WHERE idempotency_key = ?',
     )
-      .bind(now, key, shareId, billId)
-      .run()
+      .bind(key)
+      .first<PaymentRow>()
+    if (prior) {
+      if (
+        prior.share_id !== shareId ||
+        (requestedAmount !== undefined && prior.amount_cents !== requestedAmount)
+      ) {
+        return error(c, 409, 'Idempotency key was already used for a different payment')
+      }
+      const priorShare = await c.env.DB.prepare(
+        'SELECT member_id FROM shares WHERE id = ? AND bill_id = ?',
+      )
+        .bind(shareId, billId)
+        .first<{ member_id: number }>()
+      if (!priorShare) return error(c, 404, 'Bill or share not found')
+      return c.json({
+        id: String(shareId),
+        memberId: String(priorShare.member_id),
+        amountCents: prior.amount_cents,
+        paidAt: prior.created_at,
+      })
+    }
+
     const share = await c.env.DB.prepare(
-      'SELECT id, member_id, amount_cents, paid_at, idempotency_key FROM shares WHERE id = ? AND bill_id = ?',
+      'SELECT id, member_id, amount_cents, paid_cents FROM shares WHERE id = ? AND bill_id = ?',
     )
       .bind(shareId, billId)
       .first<ShareRow>()
     if (!share) return error(c, 404, 'Bill or share not found')
-    if (update.meta.changes === 1 || share.idempotency_key === key) {
-      return c.json({
-        id: String(share.id),
-        memberId: String(share.member_id),
-        amountCents: share.amount_cents,
-        paidAt: share.paid_at,
-      })
+    const outstanding = share.amount_cents - (share.paid_cents ?? 0)
+    if (outstanding <= 0) return error(c, 409, 'Share has already been paid with a different key')
+    const amount = requestedAmount ?? outstanding
+    if (amount > outstanding) return error(c, 422, 'Payment exceeds the outstanding share balance')
+
+    const now = new Date().toISOString()
+    const results = await c.env.DB.batch([
+      c.env.DB.prepare(
+        'INSERT INTO payments (share_id, amount_cents, idempotency_key, created_at) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM shares WHERE id = ? AND bill_id = ? AND paid_cents + ? <= amount_cents)',
+      ).bind(shareId, amount, key, now, shareId, billId, amount),
+      c.env.DB.prepare(
+        `UPDATE shares SET paid_cents = paid_cents + ?,
+          paid_at = CASE WHEN paid_cents + ? = amount_cents THEN ? ELSE NULL END,
+          idempotency_key = CASE WHEN paid_cents + ? = amount_cents THEN ? ELSE NULL END
+         WHERE id = ? AND bill_id = ? AND EXISTS (SELECT 1 FROM payments WHERE idempotency_key = ? AND share_id = ?)`,
+      ).bind(amount, amount, now, amount, key, shareId, billId, key, shareId),
+    ])
+    if (results[0]?.meta.changes !== 1) {
+      const existing = await c.env.DB.prepare(
+        'SELECT id, share_id, amount_cents, idempotency_key, created_at FROM payments WHERE idempotency_key = ?',
+      )
+        .bind(key)
+        .first<PaymentRow>()
+      if (existing?.share_id === shareId && existing.amount_cents === amount) {
+        return c.json({
+          id: String(shareId),
+          memberId: String(share.member_id),
+          amountCents: existing.amount_cents,
+          paidAt: existing.created_at,
+        })
+      }
+      if (existing) return error(c, 409, 'Idempotency key was already used for a different payment')
+      const current = await c.env.DB.prepare(
+        'SELECT amount_cents, paid_cents FROM shares WHERE id = ? AND bill_id = ?',
+      )
+        .bind(shareId, billId)
+        .first<{ amount_cents: number; paid_cents: number }>()
+      if (current && current.paid_cents >= current.amount_cents) {
+        return error(c, 409, 'Share has already been paid with a different key')
+      }
+      return error(c, 422, 'Payment exceeds the outstanding share balance')
     }
-    return error(c, 409, 'Share has already been paid with a different key')
+    return c.json({
+      id: String(shareId),
+      memberId: String(share.member_id),
+      amountCents: amount,
+      paidAt: now,
+    })
   } catch {
+    const existing = await c.env.DB.prepare(
+      'SELECT id, share_id, amount_cents, idempotency_key, created_at FROM payments WHERE idempotency_key = ?',
+    )
+      .bind(key)
+      .first<PaymentRow>()
+      .catch(() => null)
+    if (existing) {
+      if (
+        existing.share_id !== shareId ||
+        (requestedAmount !== undefined && existing.amount_cents !== requestedAmount)
+      ) {
+        return error(c, 409, 'Idempotency key was already used for a different payment')
+      }
+      const existingShare = await c.env.DB.prepare(
+        'SELECT member_id FROM shares WHERE id = ? AND bill_id = ?',
+      )
+        .bind(shareId, billId)
+        .first<{ member_id: number }>()
+      if (existingShare)
+        return c.json({
+          id: String(shareId),
+          memberId: String(existingShare.member_id),
+          amountCents: existing.amount_cents,
+          paidAt: existing.created_at,
+        })
+    }
     return error(c, 500, 'Could not process payment')
   }
 })
@@ -191,7 +299,7 @@ app.get('/api/homes/:homeId/balances', async (c) => {
       .first<{ id: number }>()
     if (!home) return error(c, 404, 'Home not found')
     const result =
-      await c.env.DB.prepare(`SELECT m.id AS member_id, m.name, COALESCE(SUM(CASE WHEN s.paid_at IS NULL AND b.home_id = m.home_id THEN s.amount_cents ELSE 0 END), 0) AS outstanding_cents
+      await c.env.DB.prepare(`SELECT m.id AS member_id, m.name, COALESCE(SUM(CASE WHEN b.home_id = m.home_id THEN s.amount_cents - s.paid_cents ELSE 0 END), 0) AS outstanding_cents
       FROM members m LEFT JOIN shares s ON s.member_id = m.id LEFT JOIN bills b ON b.id = s.bill_id AND b.home_id = m.home_id
       WHERE m.home_id = ? GROUP BY m.id, m.name ORDER BY m.id`)
         .bind(homeId)
@@ -232,7 +340,7 @@ app.get('/api/homes/:homeId', async (c) => {
       .bind(homeId)
       .all<ShareRow & { bill_id: string }>()
     const balances = await c.env.DB.prepare(
-      `SELECT m.id AS member_id, m.name, COALESCE(SUM(CASE WHEN s.paid_at IS NULL AND b.home_id = m.home_id THEN s.amount_cents ELSE 0 END), 0) AS outstanding_cents FROM members m LEFT JOIN shares s ON s.member_id = m.id LEFT JOIN bills b ON b.id = s.bill_id AND b.home_id = m.home_id WHERE m.home_id = ? GROUP BY m.id, m.name ORDER BY m.id`,
+      `SELECT m.id AS member_id, m.name, COALESCE(SUM(CASE WHEN b.home_id = m.home_id THEN s.amount_cents - s.paid_cents ELSE 0 END), 0) AS outstanding_cents FROM members m LEFT JOIN shares s ON s.member_id = m.id LEFT JOIN bills b ON b.id = s.bill_id AND b.home_id = m.home_id WHERE m.home_id = ? GROUP BY m.id, m.name ORDER BY m.id`,
     )
       .bind(homeId)
       .all<{ member_id: number; name: string; outstanding_cents: number }>()
